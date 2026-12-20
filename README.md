@@ -1,7 +1,5 @@
 # luci-app-fan-bpir4
 
-[中文文档](README.zh-CN.md)
-
 LuCI fan control application for **Banana Pi BPI-R4** (MediaTek MT7988A / Filogic 880).
 
 ## Features
@@ -10,7 +8,7 @@ LuCI fan control application for **Banana Pi BPI-R4** (MediaTek MT7988A / Filogi
 - **Auto mode** — leverages the kernel `step_wise` thermal governor; configurable trip-point temperatures (low / medium / full speed)
 - **Manual mode** — fixed PWM duty cycle with dead-zone warnings (start threshold 66/255, stop threshold 43/255) and quick preset buttons
 - **Safe governor switching** — pre-sets the correct PWM based on current temperature before handing off to `step_wise`, preventing the fan from staying stopped after returning from manual mode
-- **i18n** — English and Simplified Chinese (zh-cn / zh_Hans)
+- **i18n** — English
 
 ## Screenshot
 

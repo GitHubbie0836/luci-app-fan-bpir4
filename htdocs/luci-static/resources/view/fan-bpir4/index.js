@@ -5,26 +5,113 @@
 'require ui';
 'require poll';
 
-/* ── Hardware paths ─────────────────────────────────────────────────────── */
-var THERMAL_ZONE = '/sys/class/thermal/thermal_zone0';
-var PWM_FAN      = '/sys/class/hwmon/hwmon1';
-/* hwmon0 = cpu_thermal, hwmon2/3/4 = mt7996 WiFi radios */
-var HWMON_CPU    = '/sys/class/hwmon/hwmon0/temp1_input';
-var HWMON_WIFI   = [
-	'/sys/class/hwmon/hwmon2/temp1_input',
-	'/sys/class/hwmon/hwmon3/temp1_input',
-	'/sys/class/hwmon/hwmon4/temp1_input'
-];
+/* ── Hardware discovery ─────────────────────────────────────────────────── */
+/* hwmon / thermal / trip indices are NOT stable (kernel version, extra Wi-Fi
+   cards, NVMe or SATA sensors all shift them), so everything is found by its
+   sysfs name or type when the page loads. A missing device is null. */
+var THERMAL_ZONE = null;   /* zone of type cpu-thermal */
+var PWM_FAN      = null;   /* hwmon named pwmfan */
+var HWMON_CPU    = null;   /* temp1_input of the cpu_thermal hwmon */
+var HWMON_WIFI   = [];     /* temp1_input of each Wi-Fi radio (phy0, phy1, ...) */
+var WIFI_NAMES   = [];
+var COOLING_DEV  = null;   /* cooling device of type pwm-fan */
 /* UCI: section is anonymous @fan-bpir4[0], access via sections() */
 var UCI_PKG = 'fan-bpir4';
 var UCI_TYPE = 'fan-bpir4';
 
 var COOLING_LEVELS = [0, 80, 128, 255];
+/* The three "active" trip points, coolest first, are low / med / high. */
 var TRIP_MAP = {
-	high: { sysfs: THERMAL_ZONE + '/trip_point_2_temp', label: 'active-high', state: 3 },
-	med:  { sysfs: THERMAL_ZONE + '/trip_point_3_temp', label: 'active-med',  state: 2 },
-	low:  { sysfs: THERMAL_ZONE + '/trip_point_4_temp', label: 'active-low',  state: 1 }
+	high: { sysfs: null, label: 'active-high', state: 3 },
+	med:  { sysfs: null, label: 'active-med',  state: 2 },
+	low:  { sysfs: null, label: 'active-low',  state: 1 }
 };
+var HELPER = '/usr/libexec/fan-bpir4-set';
+
+function trimRead(path) {
+	return L.resolveDefault(fs.read(path), '').then(function (s) { return String(s).trim(); });
+}
+/* read a file, or resolve to def when the device is missing / unreadable */
+function rd(path, def) {
+	return path ? L.resolveDefault(fs.read(path), def) : Promise.resolve(def);
+}
+function numKey(s) {
+	var m = String(s).match(/(\d+)\D*$/);
+	return m ? parseInt(m[1], 10) : 0;
+}
+function listNames(dir, re) {
+	return L.resolveDefault(fs.list(dir), []).then(function (l) {
+		return (l || []).map(function (e) { return e.name; }).filter(function (n) { return re.test(n); });
+	});
+}
+function tagEntries(dir, names, file) {
+	return Promise.all(names.map(function (n) {
+		return trimRead(dir + '/' + n + '/' + file).then(function (v) {
+			return { name: n, dir: dir + '/' + n, val: v };
+		});
+	}));
+}
+
+function detectTrips() {
+	TRIP_MAP.high.sysfs = TRIP_MAP.med.sysfs = TRIP_MAP.low.sysfs = null;
+	if (!THERMAL_ZONE) return Promise.resolve();
+	return listNames(THERMAL_ZONE, /^trip_point_\d+_type$/).then(function (names) {
+		return Promise.all(names.map(function (n) {
+			var base = THERMAL_ZONE + '/' + n.replace(/_type$/, '');
+			return Promise.all([ trimRead(THERMAL_ZONE + '/' + n), trimRead(base + '_temp') ]).then(function (v) {
+				return { temp: base + '_temp', type: v[0], val: parseInt(v[1], 10) };
+			});
+		}));
+	}).then(function (trips) {
+		var act = trips.filter(function (t) { return t.type === 'active' && !isNaN(t.val); })
+			.sort(function (a, b) { return a.val - b.val; });
+		if (act.length === 3) {
+			TRIP_MAP.low.sysfs  = act[0].temp;
+			TRIP_MAP.med.sysfs  = act[1].temp;
+			TRIP_MAP.high.sysfs = act[2].temp;
+		}
+	});
+}
+
+function detectHardware() {
+	var HW = '/sys/class/hwmon', TH = '/sys/class/thermal';
+	return Promise.all([
+		listNames(HW, /^hwmon\d+$/),
+		listNames(TH, /^thermal_zone\d+$/),
+		listNames(TH, /^cooling_device\d+$/)
+	]).then(function (r) {
+		return Promise.all([ tagEntries(HW, r[0], 'name'), tagEntries(TH, r[1], 'type'), tagEntries(TH, r[2], 'type') ]);
+	}).then(function (r) {
+		var byNum = function (a, b) { return numKey(a.name) - numKey(b.name); };
+		var hw = r[0].sort(byNum), zones = r[1].sort(byNum), cdevs = r[2].sort(byNum);
+		var one = function (a, f) { return a.filter(f)[0] || null; };
+		var pwm  = one(hw, function (h) { return h.val === 'pwmfan'; });
+		var cpu  = one(hw, function (h) { return h.val === 'cpu_thermal'; });
+		var zone = one(zones, function (z) { return /^cpu[-_]thermal$/.test(z.val); }) || zones[0] || null;
+		var cdev = one(cdevs, function (c) { return c.val === 'pwm-fan'; });
+		var wifi = hw.filter(function (h) { return /^(mt\d+_)?phy\d+$/.test(h.val) || /^mt76/.test(h.val); })
+			.sort(function (a, b) { return numKey(a.val) - numKey(b.val); });
+
+		PWM_FAN      = pwm  ? pwm.dir : null;
+		HWMON_CPU    = cpu  ? cpu.dir + '/temp1_input' : null;
+		THERMAL_ZONE = zone ? zone.dir : null;
+		COOLING_DEV  = cdev ? cdev.dir : null;
+		HWMON_WIFI   = wifi.slice(0, 3).map(function (h) { return h.dir + '/temp1_input'; });
+		WIFI_NAMES   = wifi.slice(0, 3).map(function (h) { return h.val; });
+		return detectTrips();
+	});
+}
+
+/* Saves to UCI and applies; every value is validated again by the helper. */
+function callSet(mode, pwm, low, med, high) {
+	return fs.exec(HELPER, ['set', mode, String(pwm), String(low), String(med), String(high)]).then(function (r) {
+		var out = null;
+		try { out = JSON.parse(String(r.stdout || '').trim()); } catch (e) { /* not JSON */ }
+		if (!out) throw new Error(String(r.stderr || r.stdout || '').trim() || ('exit code ' + r.code));
+		if (!out.ok) throw new Error(out.error || 'failed');
+		return out;
+	});
+}
 
 function showToast(msg, type, duration) {
 	var colors = { info: '#1890ff', success: '#52c41a', warning: '#fa8c16', error: '#ff4d4f' };
@@ -75,10 +162,6 @@ function uciSid() {
 function uciGet(opt, def) {
 	var sid = uciSid();
 	return sid ? (uci.get(UCI_PKG, sid, opt) || def) : def;
-}
-function uciSet(opt, val) {
-	var sid = uciSid();
-	if (sid) uci.set(UCI_PKG, sid, opt, val);
 }
 /* SVG fan blade ------------------------------------------------------------ */
 function makeFanSVG() {
@@ -209,18 +292,18 @@ function makeFanSVG() {
 return view.extend({
 
 	load: function () {
-		return Promise.all([
+		return detectHardware().then(function () { return Promise.all([
 			uci.load(UCI_PKG),
-			L.resolveDefault(fs.read(HWMON_CPU), '0'),
-			L.resolveDefault(fs.read(HWMON_WIFI[0]), '0'),
-			L.resolveDefault(fs.read(HWMON_WIFI[1]), '0'),
-			L.resolveDefault(fs.read(HWMON_WIFI[2]), '0'),
-			L.resolveDefault(fs.read(PWM_FAN + '/pwm1'), '0'),
-			L.resolveDefault(fs.read(THERMAL_ZONE + '/policy'), 'step_wise'),
-			L.resolveDefault(fs.read('/sys/class/thermal/cooling_device0/cur_state'), '0'),
-			L.resolveDefault(fs.read(TRIP_MAP.high.sysfs), '115000'),
-			L.resolveDefault(fs.read(TRIP_MAP.med.sysfs),  '85000'),
-			L.resolveDefault(fs.read(TRIP_MAP.low.sysfs),  '40000'),
+			rd(HWMON_CPU, '0'),
+			rd(HWMON_WIFI[0], '0'),
+			rd(HWMON_WIFI[1], '0'),
+			rd(HWMON_WIFI[2], '0'),
+			rd(PWM_FAN && PWM_FAN + '/pwm1', '0'),
+			rd(THERMAL_ZONE && THERMAL_ZONE + '/policy', 'step_wise'),
+			rd(COOLING_DEV && COOLING_DEV + '/cur_state', '0'),
+			rd(TRIP_MAP.high.sysfs, '115000'),
+			rd(TRIP_MAP.med.sysfs,  '85000'),
+			rd(TRIP_MAP.low.sysfs,  '40000'),
 			L.resolveDefault(fs.read('/proc/stat'), ''),
 			L.resolveDefault(fs.read('/proc/loadavg'), '0 0 0'),
 			L.resolveDefault(fs.read('/proc/meminfo'), ''),
@@ -229,7 +312,7 @@ return view.extend({
 			L.resolveDefault(fs.read('/sys/devices/system/cpu/cpu2/cpufreq/scaling_cur_freq'), '0'),
 			L.resolveDefault(fs.read('/sys/devices/system/cpu/cpu3/cpufreq/scaling_cur_freq'), '0'),
 			L.resolveDefault(fs.read('/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq'), '1800000')
-		]);
+		]); });
 	},
 
 	render: function (data) {
@@ -477,11 +560,11 @@ return view.extend({
 		}
 		var tempCard = E('div', { class: 'fan-card' }, [
 			E('div', { class: 'fan-card-title' }, _('Temperature')),
-			makeTempRow('fan-temp-cpu', 'CPU / SoC',    cpuTemp),
-			makeTempRow('fan-temp-24g', 'WiFi 2.4 GHz', w24Temp),
-			makeTempRow('fan-temp-5g',  'WiFi 5 GHz',   w5Temp),
-			makeTempRow('fan-temp-6g',  'WiFi 6 GHz',   w6Temp)
-		]);
+			makeTempRow('fan-temp-cpu', 'CPU / SoC', cpuTemp)
+		].concat(HWMON_WIFI.map(function (p, i) {
+			var label = WIFI_NAMES.length === 3 ? ['WiFi 2.4 GHz', 'WiFi 5 GHz', 'WiFi 6 GHz'][i] : 'WiFi (' + WIFI_NAMES[i] + ')';
+			return makeTempRow('fan-temp-wifi' + i, label, Math.round(parseInt(data[2 + i]) / 1000) || 0);
+		})));
 
 		var dashboard = E('div', { class: 'fan-dashboard-wrap' }, [
 			E('div', { class: 'fan-dashboard' }, [ fanCard, cpuCard, tempCard ])
@@ -680,6 +763,10 @@ return view.extend({
 			style,
 			E('h2', { style: 'margin-bottom:16px;font-size:18px;font-weight:700;color:#222' },
 				_('Fan Control') + ' — BPI R4'),
+			PWM_FAN ? E('span') : E('div', {
+				class: 'alert-message warning',
+				style: 'margin-bottom:12px'
+			}, _('Fan device (pwmfan) not found. Is kmod-hwmon-pwmfan installed and is this a BPI-R4?')),
 			dashboard,
 			memBar,
 			modeSection,
@@ -747,87 +834,25 @@ return view.extend({
 			if (tHigh) tHigh.textContent = '≥ ' + high + '°C';
 		};
 
-		function doUciSave() {
-			/* Save UCI via shell to avoid uci.apply() RPC conflict with anonymous sections */
-			var sid = uciSid();
-			if (!sid) return Promise.reject(new Error('UCI section not found'));
-			var chg = uci.state_ && uci.state_.changes && uci.state_.changes[UCI_PKG];
-			if (!chg || !chg[sid]) return Promise.resolve();
-			var cmds = [];
-			var esc = function(s) { return "'" + String(s).replace(/'/g, "'\\''")+"'"; };
-			Object.keys(chg[sid]).forEach(function(opt) {
-				if (opt.charAt(0) === '.') return;
-				cmds.push('uci set ' + UCI_PKG + '.@' + UCI_TYPE + '[0].' + opt + '=' + esc(chg[sid][opt]));
-			});
-			cmds.push('uci commit ' + UCI_PKG);
-			return fs.exec('/bin/sh', ['-c', cmds.join('; ')]);
-		}
-
+		/* All writes go through the validated helper (saves UCI + applies). */
 		window._fan_apply = function () {
 			var msg = document.getElementById('fan-apply-msg');
 			if (msg) { msg.textContent = _('Applying...'); msg.style.color = '#1890ff'; }
 
-			var mode = _currentMode;
-			var sysfsPromises = [];
-
-			if (mode === 'manual') {
-				var slPwm = document.getElementById('fan-sl-pwm');
-				var pwmVal = slPwm ? parseInt(slPwm.value) : uciPwm;
-				sysfsPromises = [
-					fs.write(THERMAL_ZONE + '/policy', 'user_space\n'),
-					fs.write(PWM_FAN + '/pwm1_enable', '1\n'),
-					fs.write(PWM_FAN + '/pwm1', pwmVal + '\n')
-				];
-				uciSet('mode', 'manual');
-				uciSet('pwm', String(pwmVal));
-			} else {
-				var slLow  = document.getElementById('fan-sl-low');
-				var slMed  = document.getElementById('fan-sl-med');
-				var slHigh = document.getElementById('fan-sl-high');
-				var tLow  = slLow  ? parseInt(slLow.value)  : uciTempLow;
-				var tMed  = slMed  ? parseInt(slMed.value)  : uciTempMed;
-				var tHigh = slHigh ? parseInt(slHigh.value) : uciTempHigh;
-				uciSet('mode', 'auto');
-				uciSet('temp_low',  String(tLow));
-				uciSet('temp_med',  String(tMed));
-				uciSet('temp_high', String(tHigh));
-				/* Sequential: write trip temps, read current temp to compute
-				   correct initial PWM, pre-set it in user_space, then hand
-				   off to step_wise. thermal_zone0 has polling_delay=0
-				   (interrupt-driven) so step_wise won't re-evaluate on
-				   governor switch — we must prime the correct PWM ourselves. */
-				sysfsPromises = [
-					fs.write(TRIP_MAP.high.sysfs, (tHigh * 1000) + '\n')
-						.then(function () { return fs.write(TRIP_MAP.med.sysfs,  (tMed  * 1000) + '\n'); })
-						.then(function () { return fs.write(TRIP_MAP.low.sysfs,  (tLow  * 1000) + '\n'); })
-						.then(function () { return fs.read(THERMAL_ZONE + '/temp'); })
-						.then(function (tempRaw) {
-							var curTemp = parseInt(tempRaw) || 0;
-							var initPwm;
-							if      (curTemp >= tHigh * 1000) initPwm = 255;
-							else if (curTemp >= tMed  * 1000) initPwm = 128;
-							else if (curTemp >= tLow  * 1000) initPwm = 80;
-							else                              initPwm = 0;
-							return fs.write(THERMAL_ZONE + '/policy', 'user_space\n')
-								.then(function () { return fs.write(PWM_FAN + '/pwm1_enable', '1\n'); })
-								.then(function () { return fs.write(PWM_FAN + '/pwm1', initPwm + '\n'); })
-								.then(function () { return fs.write(THERMAL_ZONE + '/policy', 'step_wise\n'); });
-						})
-				];
-			}
-
-			Promise.all(sysfsPromises).then(function () {
-				return doUciSave();
-			}).then(function () {
+			var val = function (id, def) { var el = document.getElementById(id); return el ? parseInt(el.value) : def; };
+			callSet(_currentMode, val('fan-sl-pwm', uciPwm), val('fan-sl-low', uciTempLow),
+				val('fan-sl-med', uciTempMed), val('fan-sl-high', uciTempHigh)).then(function (out) {
 				if (msg) { msg.textContent = _('Applied successfully.'); msg.style.color = '#52c41a'; }
 				showToast(_('Fan settings applied.'), 'success');
+				if (out.warning) showToast(_('Warning: ') + out.warning, 'warning', 6000);
 				setTimeout(function () {
 					if (msg && msg.textContent === _('Applied successfully.'))
 						msg.textContent = '';
 				}, 4000);
 			}).catch(function (err) {
-				if (msg) { msg.textContent = _('Error: ') + String(err); msg.style.color = '#ff4d4f'; }
-				showToast(_('Failed to apply: ') + String(err), 'error');
+				var m = (err && err.message) ? err.message : String(err);
+				if (msg) { msg.textContent = _('Error: ') + m; msg.style.color = '#ff4d4f'; }
+				showToast(_('Failed to apply: ') + m, 'error', 6000);
 			});
 		};
 
@@ -844,22 +869,11 @@ return view.extend({
 						click: function () {
 							ui.hideModal();
 							var msg = document.getElementById('fan-apply-msg');
-
-							Promise.all([
-								fs.write(THERMAL_ZONE + '/policy', 'step_wise\n'),
-								fs.write(TRIP_MAP.high.sysfs, '115000\n'),
-								fs.write(TRIP_MAP.med.sysfs,  '85000\n'),
-								fs.write(TRIP_MAP.low.sysfs,  '40000\n'),
-								fs.write(PWM_FAN + '/pwm1_enable', '1\n')
-							]).then(function () {
-								uciSet('mode', 'auto');
-								uciSet('temp_low',  '40');
-								uciSet('temp_med',  '85');
-								uciSet('temp_high', '115');
-								return doUciSave();
-							}).then(function () {
+							var slPwm = document.getElementById('fan-sl-pwm');
+							callSet('auto', slPwm ? parseInt(slPwm.value) : uciPwm, 40, 85, 115).then(function (out) {
 								if (msg) { msg.textContent = _('Defaults restored.'); msg.style.color = '#52c41a'; }
 								showToast(_('Fan settings reset to defaults.'), 'success');
+								if (out.warning) showToast(_('Warning: ') + out.warning, 'warning', 6000);
 								// Update sliders
 								['fan-sl-low', 'fan-sl-med', 'fan-sl-high'].forEach(function (id, i) {
 									var defs = [40, 85, 115];
@@ -869,7 +883,8 @@ return view.extend({
 								window._fan_setModeUI('auto');
 								window._fan_onSliderChange();
 							}).catch(function (err) {
-								if (msg) { msg.textContent = _('Error: ') + String(err); msg.style.color = '#ff4d4f'; }
+								var m = (err && err.message) ? err.message : String(err);
+								if (msg) { msg.textContent = _('Error: ') + m; msg.style.color = '#ff4d4f'; }
 							});
 						}
 					}, _('Restore'))
@@ -904,13 +919,13 @@ return view.extend({
 		// ── Polling ───────────────────────────────────────────────────────
 		function updateStatus() {
 			return Promise.all([
-				L.resolveDefault(fs.read(HWMON_CPU), '0'),
-				L.resolveDefault(fs.read(HWMON_WIFI[0]), '0'),
-				L.resolveDefault(fs.read(HWMON_WIFI[1]), '0'),
-				L.resolveDefault(fs.read(HWMON_WIFI[2]), '0'),
-				L.resolveDefault(fs.read(PWM_FAN + '/pwm1'), '0'),
-				L.resolveDefault(fs.read(THERMAL_ZONE + '/policy'), 'step_wise'),
-				L.resolveDefault(fs.read('/sys/class/thermal/cooling_device0/cur_state'), '0'),
+				rd(HWMON_CPU, '0'),
+				rd(HWMON_WIFI[0], '0'),
+				rd(HWMON_WIFI[1], '0'),
+				rd(HWMON_WIFI[2], '0'),
+				rd(PWM_FAN && PWM_FAN + '/pwm1', '0'),
+				rd(THERMAL_ZONE && THERMAL_ZONE + '/policy', 'step_wise'),
+				rd(COOLING_DEV && COOLING_DEV + '/cur_state', '0'),
 				L.resolveDefault(fs.read('/proc/stat'), ''),
 				L.resolveDefault(fs.read('/proc/loadavg'), '0 0 0'),
 				L.resolveDefault(fs.read('/proc/meminfo'), ''),
@@ -921,13 +936,10 @@ return view.extend({
 			]).then(function (d) {
 				/* Temperatures */
 				var tCpu = Math.round(parseInt(d[0]) / 1000);
-				var tWifi= [Math.round(parseInt(d[1])/1000), Math.round(parseInt(d[2])/1000), Math.round(parseInt(d[3])/1000)];
-				var tempData = [
-					{ id: 'fan-temp-cpu', val: tCpu },
-					{ id: 'fan-temp-24g', val: tWifi[0] },
-					{ id: 'fan-temp-5g',  val: tWifi[1] },
-					{ id: 'fan-temp-6g',  val: tWifi[2] }
-				];
+				var tempData = [ { id: 'fan-temp-cpu', val: tCpu } ];
+				HWMON_WIFI.forEach(function (p, i) {
+					tempData.push({ id: 'fan-temp-wifi' + i, val: Math.round(parseInt(d[1 + i]) / 1000) || 0 });
+				});
 				tempData.forEach(function(td) {
 					var el  = document.getElementById(td.id);
 					var bar = document.getElementById(td.id + '-bar');

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Validated writer used by the LuCI page: saves the settings to UCI and applies
+# them. Usage: fan-bpir4-set set MODE PWM LOW MED HIGH   (prints one JSON line)
+. /usr/lib/fan-bpir4/common.sh
+
+fail() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
+
+[ "$1" = set ] && [ $# -eq 6 ] || fail "usage: set MODE PWM LOW MED HIGH"
+shift
+msg=$(fan_validate "$@") || fail "$msg"
+
+mode=$1
+pwm=$(fan_dec "$2"); low=$(fan_dec "$3"); med=$(fan_dec "$4"); high=$(fan_dec "$5")
+
+[ -f "/etc/config/$FAN_UCI" ] || touch "/etc/config/$FAN_UCI"
+[ "$(uci -q get "$FAN_UCI.@$FAN_UCI[0]")" = "$FAN_UCI" ] || uci add "$FAN_UCI" "$FAN_UCI" >/dev/null
+uci set "$FAN_UCI.@$FAN_UCI[0].mode=$mode"
+uci set "$FAN_UCI.@$FAN_UCI[0].pwm=$pwm"
+uci set "$FAN_UCI.@$FAN_UCI[0].temp_low=$low"
+uci set "$FAN_UCI.@$FAN_UCI[0].temp_med=$med"
+uci set "$FAN_UCI.@$FAN_UCI[0].temp_high=$high"
+uci commit "$FAN_UCI" || fail "uci commit failed"
+
+if fan_apply "$mode" "$pwm" "$low" "$med" "$high"; then
+	if [ -n "$FAN_WARN" ]; then
+		printf '{"ok":true,"warning":"%s"}\n' "$FAN_WARN"
+	else
+		echo '{"ok":true}'
+	fi
+else
+	fail "saved, but not applied: $FAN_ERR"
+fi

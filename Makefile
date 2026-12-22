@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI Fan Control for BPI R4
-LUCI_DEPENDS:=@TARGET_mediatek_filogic +luci-base
+LUCI_DEPENDS:=@TARGET_mediatek_filogic +luci-base +kmod-hwmon-pwmfan
 LUCI_PKGARCH:=all
 
 PKG_NAME:=luci-app-fan-bpir4

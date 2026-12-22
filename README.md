@@ -1,7 +1,5 @@
 # luci-app-fan-bpir4
 
-[中文文档](README.zh-CN.md)
-
 LuCI fan control application for **Banana Pi BPI-R4** (MediaTek MT7988A / Filogic 880).
 
 ## Features
@@ -18,7 +16,7 @@ LuCI fan control application for **Banana Pi BPI-R4** (MediaTek MT7988A / Filogi
 
 ## Requirements
 
-- OpenWrt 23.05+ / ImmortalWrt 24.10+ (opkg) or OpenWrt 25.12+ (apk)
+- OpenWrt 25.12+ (apk)
 - Target: `mediatek/filogic` (BPI-R4)
 - Package dependencies: `luci-base`; the kernel module `kmod-hwmon-pwmfan` must be present
 
@@ -36,7 +34,6 @@ make package/luci-app-fan-bpir4/compile V=s
 ### Install on device
 
 ```bash
-opkg install luci-app-fan-bpir4_*.ipk                  # OpenWrt <= 24.10
 apk add --allow-untrusted luci-app-fan-bpir4-*.apk     # OpenWrt 25.12+
 /etc/init.d/fan-bpir4 enable
 /etc/init.d/fan-bpir4 start

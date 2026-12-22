@@ -1,0 +1,79 @@
+name: Build apk
+
+on:
+  push:
+    tags: [ 'v*' ]          # git tag v1.1 && git push --tags  -> build + GitHub Release
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: 'OpenWrt release of your router, e.g. 25.12.5'
+        required: true
+        default: '25.12.5'
+
+permissions:
+  contents: write           # needed to attach the apk to a Release
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.5' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget zstd
+
+      - name: Download and verify the OpenWrt SDK (mediatek/filogic)
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/mediatek/filogic"
+          curl -fsSL "$BASE/" -o "$RUNNER_TEMP/index.html"
+          SDK=$(grep -o 'openwrt-sdk-[^"<> ]*Linux-x86_64\.tar\.zst' "$RUNNER_TEMP/index.html" | sed -n 1p)
+          test -n "$SDK" || { echo "SDK not found at $BASE"; exit 1; }
+          echo "SDK: $SDK"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$BASE/$SDK"
+          curl -fsSL "$BASE/sha256sums" | grep -F "$SDK" | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf "$SDK" -C sdk --strip-components=1
+
+      - name: Add this package and update feeds
+        run: |
+          set -euo pipefail
+          SDKDIR="$RUNNER_TEMP/sdk"
+          mkdir -p "$SDKDIR/package/luci-app-fan-bpir4"
+          rsync -a --exclude='.git' --exclude='.github' ./ "$SDKDIR/package/luci-app-fan-bpir4/"
+          cd "$SDKDIR"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sdk"
+          echo "CONFIG_PACKAGE_luci-app-fan-bpir4=m" >> .config
+          make defconfig
+          make package/luci-app-fan-bpir4/compile V=s -j"$(nproc)"
+
+      - name: Collect the apk
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find "$RUNNER_TEMP/sdk/bin" -name 'luci-app-fan-bpir4*.apk' -exec cp -v {} out/ \;
+          ls -l out
+          test -n "$(ls out/*.apk)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-fan-bpir4-apk
+          path: out/*.apk
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.apk

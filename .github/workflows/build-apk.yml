@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       openwrt_version:
-        description: 'OpenWrt release of your router, e.g. 25.12.5'
+        description: 'OpenWrt release of your router, e.g. 25.12.6'
         required: true
-        default: '25.12.5'
+        default: '25.12.6'
 
 permissions:
   contents: write           # needed to attach the apk to a Release
@@ -17,7 +17,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
-      OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.5' }}
+      OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.6' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -47,6 +47,9 @@ jobs:
           SDKDIR="$RUNNER_TEMP/sdk"
           mkdir -p "$SDKDIR/package/luci-app-fan-bpir4"
           rsync -a --exclude='.git' --exclude='.github' ./ "$SDKDIR/package/luci-app-fan-bpir4/"
+          # git/web uploads can drop the executable bit; the helper and init script must be executable
+          chmod 755 "$SDKDIR/package/luci-app-fan-bpir4/root/etc/init.d/fan-bpir4" \
+                    "$SDKDIR/package/luci-app-fan-bpir4/root/usr/libexec/fan-bpir4-set"
           cd "$SDKDIR"
           ./scripts/feeds update -a
           ./scripts/feeds install -a

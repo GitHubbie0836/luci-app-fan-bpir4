@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       openwrt_version:
-        description: 'OpenWrt release of your router, e.g. 25.12.6'
+        description: 'OpenWrt release of your router, e.g. 25.12.7'
         required: true
-        default: '25.12.6'
+        default: '25.12.7'
 
 permissions:
   contents: write           # needed to attach the apk to a Release
@@ -17,7 +17,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
-      OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.6' }}
+      OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.7' }}
     steps:
       - uses: actions/checkout@v6
 
